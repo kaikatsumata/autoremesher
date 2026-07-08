@@ -176,7 +176,7 @@ namespace {
         vector<double>& sincos_alpha, 
         const vector<bool>& locked,
         double global_fitting,
-        const vector<double>& local_fitting = vector<double>() 
+        const vector<double>& local_fitting = vector<double>()
     ) {
         // Step 0: normalize variables
         for(index_t f: M.facets) {
@@ -739,12 +739,34 @@ namespace GEO {
 
         vector<double> certainty(M.facets.nb());
         estimate_max_curvature_direction(M,alpha_sincos,locked,certainty);
-        double max_certainty = 0.0;
-        for(index_t f: M.facets) {
-            max_certainty = std::max(max_certainty,certainty[f]);
+        // [策C 頑健正規化] certainty(=|kmax|)の正規化を「最大値」から「95パーセンタイル」へ。
+        // 最大値は外れクリース（|kmax|/|kmin| が数百倍の稜線）に支配され、管など中曲率領域の
+        // certainty が正規化後 ~0.02 に潰れてデータ適合が消え、フィールドが自由回転して螺旋を生む。
+        // p95 正規化＋[0,1]クランプにより外れ値の影響を排し、管 certainty を ~0.13 に回復する
+        // （g01 の計装測定で確認、`docs/design/2026-07-08-strategy-c-field-anisotropy.md`）。
+        double certainty_norm = 0.0;
+        {
+            std::vector<double> sorted_certainty;
+            sorted_certainty.reserve(M.facets.nb());
+            for(index_t f: M.facets) {
+                if(!Numeric::is_nan(certainty[f])) {
+                    sorted_certainty.push_back(certainty[f]);
+                }
+            }
+            if(!sorted_certainty.empty()) {
+                std::sort(sorted_certainty.begin(), sorted_certainty.end());
+                certainty_norm = sorted_certainty[
+                    (size_t)(0.95 * double(sorted_certainty.size()-1))
+                ];
+            }
         }
         for(index_t f: M.facets) {
-            certainty[f] /= max_certainty;
+            if(certainty_norm > 0.0) {
+                certainty[f] /= certainty_norm;
+                if(certainty[f] > 1.0) {
+                    certainty[f] = 1.0;
+                }
+            }
             if(Numeric::is_nan(certainty[f])) {
                 certainty[f] = 0.0;
             }
