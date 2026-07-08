@@ -451,6 +451,10 @@ win32 {
 macx {
     INCLUDEPATH += /opt/homebrew/opt/tbb/include
     LIBS += -L/opt/homebrew/opt/tbb/lib -ltbbmalloc_proxy -ltbbmalloc -ltbb
+    # 新しいmacOS SDK（10.9以降で非推奨、近年のSDKで完全撤去）では AGL.framework が存在せず
+    # Qt5 mkspec の QMAKE_LIBS_OPENGL = "-framework OpenGL -framework AGL" がリンクで失敗する。
+    # AGL を外し OpenGL のみを残す。
+    QMAKE_LIBS_OPENGL = -framework OpenGL
 }
 unix:!macx {
     LIBS += -ltbb -lz -ldl
