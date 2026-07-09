@@ -59,6 +59,8 @@
 #include <tbb/mutex.h>
 #include <tbb/parallel_for.h>
 #endif
+#include <functional>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -189,6 +191,135 @@ static void ReportProgress(void* tag, float progress)
     context->autoRemesher->updateProgress(context->islandIndex, totalProgress);
 }
 
+// デバッグ用: 三角形リストの manifold 検査（3+面共有の無向辺 / 同方向 repeated halfedge を数える）
+// AR_DEBUG_VALIDATE=1 で有効。内部 isotropic remesh が非manifold を導入していないかの切り分け用。
+static void debugValidateTriangles(const char* tag, size_t islandIndex,
+    const std::vector<std::vector<size_t>>& triangles)
+{
+    if (nullptr == getenv("AR_DEBUG_VALIDATE"))
+        return;
+    std::map<std::pair<size_t, size_t>, int> undirected;
+    std::map<std::pair<size_t, size_t>, int> directed;
+    for (const auto& tri : triangles) {
+        for (size_t j = 0; j < 3; ++j) {
+            size_t a = tri[j], b = tri[(j + 1) % 3];
+            directed[{ a, b }]++;
+            undirected[{ std::min(a, b), std::max(a, b) }]++;
+        }
+    }
+    size_t nonManifold = 0, boundary = 0, repeated = 0;
+    for (const auto& it : undirected) {
+        if (it.second > 2)
+            nonManifold++;
+        else if (it.second == 1)
+            boundary++;
+    }
+    for (const auto& it : directed)
+        if (it.second > 1)
+            repeated++;
+    fprintf(stderr, "[AR_DEBUG] island=%zu %s: tris=%zu nonmanifold_edges=%zu boundary=%zu repeated_halfedges=%zu\n",
+        islandIndex, tag, triangles.size(), nonManifold, boundary, repeated);
+}
+
+// 非manifold 修復: geogram quad_cover が要求する 2-manifold + coherent orientation を満たすよう、
+// 違反辺（3+面共有 / 同方向 repeated halfedge）の余剰面と bowtie 頂点（複数 fan 共有）を
+// 頂点複製で局所的に切り離す（辺を boundary 化。quad_cover は boundary を許容する）。
+// 内部 isotropic remesh が少数の非manifold を生成する（実測: 39k tris で 22 辺/44 半辺）ため、
+// remesh 直後に適用して assert(quad_cover.cpp:207/297) を防ぐ。
+template <typename VertexT>
+static void fixNonManifoldTriangles(std::vector<VertexT>& vertices,
+    std::vector<std::vector<size_t>>& triangles)
+{
+    // --- 1) 辺の修復: 各無向辺で「(a,b)方向1枚 + (b,a)方向1枚」の正しい opposite ペアのみ残す ---
+    std::map<std::pair<size_t, size_t>, std::vector<std::pair<size_t, size_t>>> edgeUses; // 無向辺 → [(face, slot)]
+    for (size_t fi = 0; fi < triangles.size(); ++fi) {
+        for (size_t j = 0; j < 3; ++j) {
+            size_t a = triangles[fi][j], b = triangles[fi][(j + 1) % 3];
+            edgeUses[{ std::min(a, b), std::max(a, b) }].push_back({ fi, j });
+        }
+    }
+    std::vector<std::pair<size_t, size_t>> toDetach; // (face, slot)
+    for (const auto& it : edgeUses) {
+        const auto& uses = it.second;
+        if (uses.size() <= 1)
+            continue;
+        bool keptForward = false, keptBackward = false;
+        for (const auto& use : uses) {
+            size_t a = triangles[use.first][use.second];
+            size_t b = triangles[use.first][(use.second + 1) % 3];
+            bool forward = a < b;
+            if (forward && !keptForward)
+                keptForward = true;
+            else if (!forward && !keptBackward)
+                keptBackward = true;
+            else
+                toDetach.push_back(use);
+        }
+    }
+    for (const auto& d : toDetach) {
+        size_t fi = d.first, j = d.second;
+        for (size_t s : { j, (j + 1) % 3 }) {
+            vertices.push_back(vertices[triangles[fi][s]]);
+            triangles[fi][s] = vertices.size() - 1;
+        }
+    }
+
+    // --- 2) bowtie 頂点の修復: 頂点を使う面群を「その頂点を含む共有辺」で fan 分解し、2つ目以降を複製 ---
+    std::unordered_map<size_t, std::vector<size_t>> vertexFaces;
+    for (size_t fi = 0; fi < triangles.size(); ++fi)
+        for (size_t j = 0; j < 3; ++j)
+            vertexFaces[triangles[fi][j]].push_back(fi);
+    for (auto& vf : vertexFaces) {
+        const size_t v = vf.first;
+        auto& flist = vf.second;
+        if (flist.size() <= 1)
+            continue;
+        std::unordered_map<size_t, size_t> parent; // face → union-find 親
+        for (size_t fi : flist)
+            parent[fi] = fi;
+        std::function<size_t(size_t)> find = [&](size_t x) {
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        };
+        std::unordered_map<size_t, std::vector<size_t>> otherToFaces; // v の対向頂点 → faces
+        for (size_t fi : flist)
+            for (size_t j = 0; j < 3; ++j)
+                if (triangles[fi][j] != v)
+                    otherToFaces[triangles[fi][j]].push_back(fi);
+        for (const auto& of : otherToFaces)
+            for (size_t k = 1; k < of.second.size(); ++k) {
+                size_t ra = find(of.second[0]), rb = find(of.second[k]);
+                if (ra != rb)
+                    parent[rb] = ra;
+            }
+        std::unordered_map<size_t, std::vector<size_t>> groups;
+        for (size_t fi : flist)
+            groups[find(fi)].push_back(fi);
+        if (groups.size() <= 1)
+            continue;
+        // 最大 fan を残し、他 fan の v を複製
+        size_t largestRoot = 0, largestSize = 0;
+        for (const auto& g : groups)
+            if (g.second.size() > largestSize) {
+                largestSize = g.second.size();
+                largestRoot = g.first;
+            }
+        for (const auto& g : groups) {
+            if (g.first == largestRoot)
+                continue;
+            vertices.push_back(vertices[v]);
+            size_t newV = vertices.size() - 1;
+            for (size_t fi : g.second)
+                for (size_t j = 0; j < 3; ++j)
+                    if (triangles[fi][j] == v)
+                        triangles[fi][j] = newV;
+        }
+    }
+}
+
 void AutoRemesher::resample(std::vector<Vector3>& vertices,
     std::vector<std::vector<size_t>>& triangles,
     double voxelSize,
@@ -197,6 +328,16 @@ void AutoRemesher::resample(std::vector<Vector3>& vertices,
     double smoothNormalDegrees,
     size_t islandIndex)
 {
+    debugValidateTriangles("before-isotropic", islandIndex, triangles);
+    // デバッグ用: 内部 isotropic remesh をスキップ（入力が既に isotropic な場合の切り分け）
+    if (nullptr != getenv("AR_SKIP_ISOTROPIC")) {
+        fprintf(stderr, "[AR_DEBUG] island=%zu: skipping internal isotropic remesh (AR_SKIP_ISOTROPIC)\n", islandIndex);
+        if (nullptr != getenv("AR_FIX_NONMANIFOLD")) {
+            fixNonManifoldTriangles(vertices, triangles);
+            debugValidateTriangles("after-fix", islandIndex, triangles);
+        }
+        return;
+    }
     std::vector<double> vertexTargetLengths;
     if (adaptivity > 0.0 && !vertices.empty()) {
         const double isoAdaptivity = adaptivity;
@@ -293,6 +434,12 @@ void AutoRemesher::resample(std::vector<Vector3>& vertices,
     isotropicRemesher.remesh();
     vertices = isotropicRemesher.remeshedVertices();
     triangles = isotropicRemesher.remeshedTriangles();
+    debugValidateTriangles("after-isotropic", islandIndex, triangles);
+    // 内部 remesh が生成し得る非manifold（geogram assert の原因）を修復
+    if (nullptr != getenv("AR_FIX_NONMANIFOLD")) {
+        fixNonManifoldTriangles(vertices, triangles);
+        debugValidateTriangles("after-fix", islandIndex, triangles);
+    }
 #if AUTO_REMESHER_DEBUG
     qDebug() << "Island[" << islandIndex << "]: Uniformly remesh done, vertex count:" << vertices.size() << " triangle count:" << triangles.size();
 #endif
