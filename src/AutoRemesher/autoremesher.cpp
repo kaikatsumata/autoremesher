@@ -510,10 +510,22 @@ bool AutoRemesher::remesh()
         double smoothNormalDegrees;
     };
 
+    // 微小 island のスキップ: fix/weld 由来の小片は quad 化の価値が無い上、
+    // mixed-integer solver を Bus error で落とすことがある（実測: Yanqing island21）。
+    // AR_MIN_ISLAND_TRIS=<n>（既定 0=無効）で n 面未満の island を捨てる。
+    size_t minIslandTriangles = 0;
+    if (const char* minStr = getenv("AR_MIN_ISLAND_TRIS"))
+        minIslandTriangles = static_cast<size_t>(atol(minStr));
+
     std::vector<IslandContext> islandContexes;
     islandContexes.reserve(trianglesIslands.size());
+    size_t skippedIslands = 0;
     for (size_t islandIndex = 0; islandIndex < trianglesIslands.size(); ++islandIndex) {
         const auto& island = trianglesIslands[islandIndex];
+        if (island.size() < minIslandTriangles) {
+            ++skippedIslands;
+            continue;
+        }
         IslandContext context;
         std::unordered_set<size_t> addedIndices;
         std::unordered_map<size_t, size_t> oldToNewVertexMap;
@@ -538,6 +550,9 @@ bool AutoRemesher::remesh()
 
         islandContexes.push_back(context);
     }
+    if (skippedIslands > 0)
+        fprintf(stderr, "[AR_DEBUG] skipped %zu islands smaller than %zu triangles\n",
+            skippedIslands, minIslandTriangles);
     setCurrentStatus("Building island contexts...");
     if (nullptr != m_progressHandler)
         m_progressHandler(m_tag, 0.03f, "Building island contexts...");
