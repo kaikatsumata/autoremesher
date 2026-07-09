@@ -481,6 +481,17 @@ bool AutoRemesher::remesh()
         m_progressHandler(m_tag, 0.01f, "Computing voxel size...");
     auto t_voxelEnd = std::chrono::high_resolution_clock::now();
 
+    // 非manifold 修復は splitToIslands の【前】に全体メッシュへ適用する。
+    // per-island 修復（resample 内）だけだと、修復の切断で island 内部に生じた別成分
+    // （例: weld 癒着部で本体と繋がっていた腕）が再分割されず、parameterize/quad 抽出が
+    // 主成分しか処理せずに欠落する（実測: pixal3d の左腕欠け）。先に修復→分割なら
+    // 切断片は独立 island として個別に quad 化され、出力にマージされる。
+    if (nullptr != getenv("AR_FIX_NONMANIFOLD")) {
+        debugValidateTriangles("pre-split-before-fix", 0, m_triangles);
+        fixNonManifoldTriangles(m_vertices, m_triangles);
+        debugValidateTriangles("pre-split-after-fix", 0, m_triangles);
+    }
+
     std::vector<std::vector<std::vector<size_t>>> trianglesIslands;
     auto t_splitStart = std::chrono::high_resolution_clock::now();
     setCurrentStatus("Splitting mesh into islands...");
