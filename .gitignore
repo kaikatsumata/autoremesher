@@ -43,3 +43,5 @@ qrc_*.cpp
 .DS_Store
 
 moc/
+_spike/
+build.log

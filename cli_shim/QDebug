@@ -1,0 +1,5 @@
+// 非Qt ビルド用 QDebug no-op shim（core の #include <QDebug> を無害化）
+#pragma once
+#include <iostream>
+struct _NoopDebug { template<class T> _NoopDebug& operator<<(const T&){ return *this; } };
+static inline _NoopDebug qDebug() { return _NoopDebug(); }
